@@ -141,85 +141,72 @@ function confirmarExportacion() {
  * Usa punto y coma (;) como separador para mejor compatibilidad con Excel en español
  */
 function exportarTablaContenedores(columnasSeleccionadas = null) {
-    const tabla = document.getElementById('tablaContenedores');
-    const tablaCompleta = document.getElementById('tablaContenedoresCompleta');
-    
-    if (!tabla) {
-        return;
-    }
-    
-// Exportación CSV: no se soporta imagen embebida; se omite la columna foto.
     if (!columnasSeleccionadas) {
-        columnasSeleccionadas = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        columnasSeleccionadas = Array.from(document.querySelectorAll('.columna-exportar:checked'))
+            .map(checkbox => Number.parseInt(checkbox.value, 10));
     }
 
-    // Asegurar que la columna foto nunca se exporte como link.
-    columnasSeleccionadas = columnasSeleccionadas.filter(col => col !== 0);
+    const parametros = new URLSearchParams(window.location.search);
+    parametros.delete('page');
 
-    // Obtener los datos de la tabla
-    let csvContent = '';
-    const filasEncabezado = tabla.querySelectorAll('thead tr');
-    const filasCompletas = tablaCompleta
-        ? tablaCompleta.querySelectorAll('tbody tr')
-        : tabla.querySelectorAll('tbody tr');
-    const rows = [...filasEncabezado, ...filasCompletas];
-
-    rows.forEach((row, rowIndex) => {
-        const cols = row.querySelectorAll('th, td');
-        const rowData = [];
-
-        cols.forEach((col, colIndex) => {
-            // Ignorar la columna foto por completo
-            if (colIndex === 0) {
-                return;
-            }
-
-            // Solo incluir si la columna está en las seleccionadas
-            if (!columnasSeleccionadas.includes(colIndex)) {
-                return;
-            }
-
-            // Obtener el texto limpio
-            let text = col.textContent.trim();
-
-            // Limpiar espacios en blanco múltiples y saltos de línea
-            text = text.replace(/\s+/g, ' ');
-            text = text.replace(/\n/g, ' ');
-
-            // Escapar comillas dobles
-            text = text.replace(/"/g, '""');
-
-            // Siempre encerrar en comillas para mayor seguridad
-            text = `"${text}"`;
-
-            rowData.push(text);
-        });
-        
-        // Solo agregar la fila si tiene datos
-        if (rowData.length > 0) {
-            // Usar punto y coma como separador (mejor para Excel en español)
-            csvContent += rowData.join(';') + '\r\n';
+    const formularioFiltros = document.getElementById('filtrosForm');
+    if (formularioFiltros) {
+        for (const [nombre, valor] of new FormData(formularioFiltros).entries()) {
+            parametros.set(nombre, valor);
         }
-    });
-    
-    // Crear blob con BOM UTF-8 para correcta visualización de caracteres especiales
-    const blob = new Blob(['\ufeff' + csvContent], { type: 'text/csv;charset=utf-8;' });
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    
-    // Obtener fecha y hora actual para el nombre del archivo
-    const fecha = new Date();
-    const fechaStr = `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, '0')}-${String(fecha.getDate()).padStart(2, '0')}`;
-    const horaStr = `${String(fecha.getHours()).padStart(2, '0')}${String(fecha.getMinutes()).padStart(2, '0')}`;
-    
-    link.setAttribute('href', url);
-    link.setAttribute('download', `reporte_contenedores_${fechaStr}_${horaStr}.csv`);
-    link.style.visibility = 'hidden';
-    
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    
-    // Limpiar la URL del objeto
-    setTimeout(() => URL.revokeObjectURL(url), 100);
+    }
+    parametros.set('columnas', columnasSeleccionadas.join(','));
+
+    if (typeof Swal !== 'undefined') {
+        Swal.fire({
+            title: 'Preparando Excel',
+            text: 'Se exportarán todos los registros que coinciden con los filtros, incluidas las fotos seleccionadas.',
+            allowOutsideClick: false,
+            didOpen: () => Swal.showLoading()
+        });
+    }
+
+    fetch(`/reportes/contenedores/exportar/?${parametros.toString()}`, {
+        method: 'GET',
+        credentials: 'same-origin'
+    })
+        .then(async response => {
+            if (!response.ok) {
+                const detalle = await response.text();
+                throw new Error(detalle || 'No se pudo generar el Excel.');
+            }
+
+            const archivo = await response.blob();
+            const encabezado = response.headers.get('Content-Disposition') || '';
+            const coincidencia = encabezado.match(/filename="?([^";]+)"?/i);
+            const nombreArchivo = coincidencia
+                ? coincidencia[1]
+                : `reporte_contenedores_${new Date().toISOString().slice(0, 10)}.xlsx`;
+            const url = URL.createObjectURL(archivo);
+            const enlace = document.createElement('a');
+            enlace.href = url;
+            enlace.download = nombreArchivo;
+            document.body.appendChild(enlace);
+            enlace.click();
+            enlace.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({
+                    icon: 'success',
+                    title: 'Excel listo',
+                    text: 'El archivo incluye todos los resultados filtrados y las fotos disponibles.',
+                    timer: 2500,
+                    showConfirmButton: false
+                });
+            }
+        })
+        .catch(error => {
+            console.error('Error al exportar reporte de contenedores:', error);
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({ icon: 'error', title: 'Error al exportar', text: error.message });
+            } else {
+                alert(error.message);
+            }
+        });
 }

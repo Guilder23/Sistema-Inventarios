@@ -7,7 +7,12 @@ from apps.productos.models import Producto, ProductoContenedor, Contenedor, Cate
 from apps.ventas.models import Venta, DetalleVenta, SesionCaja, AmortizacionCredito
 from apps.usuarios.models import PerfilUsuario
 from django.contrib.auth.models import User
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date, time
+from io import BytesIO
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.drawing.image import Image as ExcelImage
+from PIL import Image as PilImage
 import csv
 
 
@@ -677,3 +682,192 @@ def reporte_contenedores(request):
     }
     
     return render(request, 'reportes/contenedores/contenedores.html', context)
+
+
+@login_required
+def exportar_reporte_contenedores(request):
+    """Exporta todos los registros filtrados del reporte con formato Excel e imágenes."""
+    items = ProductoContenedor.objects.filter(
+        contenedor__activo=True,
+    ).select_related('producto', 'producto__categoria', 'contenedor')
+
+    buscar = request.GET.get('buscar', '').strip()
+    contenedor_id = request.GET.get('contenedor', '').strip()
+    categoria_id = request.GET.get('categoria', '').strip()
+    proveedor = request.GET.get('proveedor', '').strip()
+    estado = request.GET.get('estado', '').strip()
+    fecha_desde = request.GET.get('fecha_desde', '').strip()
+    fecha_hasta = request.GET.get('fecha_hasta', '').strip()
+    stock_minimo = request.GET.get('stock_minimo', '').strip()
+    ordenar_por = request.GET.get('ordenar', 'producto').strip()
+
+    if buscar:
+        items = items.filter(
+            Q(producto__nombre__icontains=buscar)
+            | Q(producto__codigo__icontains=buscar)
+            | Q(contenedor__nombre__icontains=buscar)
+            | Q(contenedor__proveedor__icontains=buscar)
+        )
+    if contenedor_id:
+        items = items.filter(contenedor_id=contenedor_id)
+    if categoria_id:
+        items = items.filter(producto__categoria_id=categoria_id)
+    if proveedor:
+        items = items.filter(contenedor__proveedor__icontains=proveedor)
+    if fecha_desde:
+        try:
+            desde = datetime.strptime(fecha_desde, '%Y-%m-%d').date()
+            items = items.filter(fecha_creacion__date__gte=desde)
+        except ValueError:
+            pass
+    if fecha_hasta:
+        try:
+            hasta = datetime.strptime(fecha_hasta, '%Y-%m-%d').date()
+            items = items.filter(fecha_creacion__date__lte=hasta)
+        except ValueError:
+            pass
+    if stock_minimo:
+        try:
+            items = items.filter(cantidad__gte=int(stock_minimo))
+        except ValueError:
+            pass
+
+    ordenamientos = {
+        'producto': 'producto__nombre',
+        'codigo': 'producto__codigo',
+        'contenedor': 'contenedor__nombre',
+        'proveedor': 'contenedor__proveedor',
+        'stock_desc': '-cantidad',
+        'stock_asc': 'cantidad',
+        'fecha_desc': '-fecha_actualizacion',
+        'fecha_asc': 'fecha_actualizacion',
+    }
+    items = items.order_by(ordenamientos.get(ordenar_por, 'producto__nombre'))
+
+    filas = []
+    for item in items:
+        if item.producto.stock_critico and item.cantidad <= item.producto.stock_critico:
+            estado_item = 'critico'
+        elif item.producto.stock_bajo and item.cantidad <= item.producto.stock_bajo:
+            estado_item = 'bajo'
+        else:
+            estado_item = 'normal'
+        if estado and estado_item != estado:
+            continue
+        filas.append((item, estado_item))
+
+    columnas = [int(valor) for valor in request.GET.get('columnas', '0,1,2,3,4,5,6,7,8,9,10').split(',') if valor.isdigit()]
+    columnas = [col for col in columnas if 0 <= col <= 10]
+    if not columnas:
+        return HttpResponse('Seleccione al menos una columna.', status=400)
+
+    encabezados = {
+        0: 'Foto', 1: 'Código', 2: 'Producto', 3: 'Descripción',
+        4: 'Contenedor', 5: 'Proveedor', 6: 'Precio unidad',
+        7: 'Precio caja', 8: 'Recibido', 9: 'Estado', 10: 'Actualizado',
+    }
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Reporte Contenedores'
+    ws.sheet_view.showGridLines = False
+    ws.freeze_panes = 'A5'
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = 'landscape'
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_margins.left = 0.25
+    ws.page_margins.right = 0.25
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(columnas))
+    ws['A1'] = 'REPORTE DE CONTENEDORES Y PRODUCTOS'
+    ws['A1'].font = Font(size=16, bold=True, color='FFFFFF')
+    ws['A1'].fill = PatternFill('solid', fgColor='176B55')
+    ws['A1'].alignment = Alignment(horizontal='center', vertical='center')
+    ws.row_dimensions[1].height = 32
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(columnas))
+    ws['A2'] = f'Generado: {datetime.now().strftime("%d/%m/%Y %H:%M")}  |  Registros: {len(filas)}'
+    ws['A2'].font = Font(size=10, italic=True, color='44546A')
+    ws['A2'].alignment = Alignment(horizontal='center')
+
+    for col_num, original_col in enumerate(columnas, start=1):
+        celda = ws.cell(row=4, column=col_num, value=encabezados[original_col])
+        celda.fill = PatternFill('solid', fgColor='176B55')
+        celda.font = Font(bold=True, color='FFFFFF')
+        celda.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    ws.row_dimensions[4].height = 28
+
+    anchos_base = {
+        0: 12, 1: 16, 2: 30, 3: 42, 4: 24, 5: 24,
+        6: 17, 7: 17, 8: 15, 9: 15, 10: 21,
+    }
+    borde = Border(
+        left=Side(style='thin', color='D8E5DF'),
+        right=Side(style='thin', color='D8E5DF'),
+        top=Side(style='thin', color='D8E5DF'),
+        bottom=Side(style='thin', color='D8E5DF'),
+    )
+    cache_imagenes = {}
+
+    for numero_fila, (item, estado_item) in enumerate(filas, start=5):
+        producto = item.producto
+        valores = {
+            0: '',
+            1: producto.codigo,
+            2: producto.nombre,
+            3: producto.descripcion or 'Sin descripción',
+            4: item.contenedor.nombre,
+            5: item.contenedor.proveedor,
+            6: producto.precio_unidad,
+            7: producto.precio_caja,
+            8: item.cantidad_recibida,
+            9: estado_item.capitalize(),
+            10: item.fecha_actualizacion.strftime('%d/%m/%Y %H:%M') if item.fecha_actualizacion else '',
+        }
+        for col_num, original_col in enumerate(columnas, start=1):
+            celda = ws.cell(row=numero_fila, column=col_num, value=valores[original_col])
+            celda.border = borde
+            celda.alignment = Alignment(vertical='center', wrap_text=True)
+            if original_col in (6, 7):
+                celda.number_format = '"Bs." #,##0.00'
+
+        if 0 in columnas:
+            foto = producto.foto
+            if foto:
+                clave = foto.name
+                if clave not in cache_imagenes:
+                    try:
+                        with foto.open('rb') as archivo:
+                            imagen = PilImage.open(BytesIO(archivo.read())).convert('RGB')
+                        imagen.thumbnail((96, 96), PilImage.Resampling.LANCZOS)
+                        miniatura = BytesIO()
+                        imagen.save(miniatura, format='JPEG', quality=68, optimize=True)
+                        cache_imagenes[clave] = miniatura.getvalue()
+                    except Exception:
+                        cache_imagenes[clave] = None
+                datos_imagen = cache_imagenes[clave]
+                if datos_imagen:
+                    imagen_excel = ExcelImage(BytesIO(datos_imagen))
+                    imagen_excel.width = 68
+                    imagen_excel.height = 68
+                    col_foto = columnas.index(0) + 1
+                    ws.add_image(imagen_excel, f'{ws.cell(row=numero_fila, column=col_foto).column_letter}{numero_fila}')
+
+        ws.row_dimensions[numero_fila].height = 58 if 0 in columnas else 36
+        color_estado = {'critico': 'FCE4D6', 'bajo': 'FFF2CC'}.get(estado_item)
+        if color_estado:
+            for celda in ws[numero_fila]:
+                celda.fill = PatternFill('solid', fgColor=color_estado)
+
+    for col_num, original_col in enumerate(columnas, start=1):
+        ws.column_dimensions[ws.cell(row=4, column=col_num).column_letter].width = anchos_base[original_col]
+    if filas:
+        ws.auto_filter.ref = f'A4:{ws.cell(row=4, column=len(columnas)).column_letter}{len(filas) + 4}'
+
+    salida = BytesIO()
+    wb.save(salida)
+    response = HttpResponse(
+        salida.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = f'attachment; filename="reporte_contenedores_{date.today().isoformat()}.xlsx"'
+    return response
