@@ -2,8 +2,16 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib import messages
 from django.db.models import Q, F, Sum
-from django.http import JsonResponse
+from django.http import JsonResponse, HttpResponse
 from django.core.paginator import Paginator
+
+from io import BytesIO
+from datetime import date
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.drawing.image import Image as ExcelImage
+from PIL import Image as PilImage
 
 from .models import Inventario, MovimientoInventario
 from apps.usuarios.models import PerfilUsuario
@@ -676,6 +684,366 @@ def ver_inventario_general(request):
     }
     
     return render(request, 'inventario/general.html', context)
+
+
+def _imagen_excel_optimizada(foto, tamaño=96):
+    """Descarga/abre la foto y la convierte en una miniatura liviana para Excel."""
+    if not foto:
+        return None
+    try:
+        clave = getattr(foto, 'name', str(foto))
+        cache = getattr(_imagen_excel_optimizada, '_cache', None)
+        if cache is None:
+            cache = {}
+            _imagen_excel_optimizada._cache = cache
+        if clave in cache:
+            return BytesIO(cache[clave])
+
+        if hasattr(foto, 'open'):
+            foto.open('rb')
+            contenido = foto.read()
+        else:
+            contenido = foto
+        if not contenido:
+            return None
+
+        entrada = BytesIO(contenido)
+        imagen = PilImage.open(entrada)
+        imagen = imagen.convert('RGB')
+
+        imagen.thumbnail((tamaño, tamaño), PilImage.Resampling.LANCZOS)
+        salida = BytesIO()
+        imagen.save(salida, format='JPEG', quality=72, optimize=True)
+        datos = salida.getvalue()
+        cache[clave] = datos
+        return BytesIO(datos)
+    except Exception:
+        return None
+
+
+def _estilo_tabla_inventario(ws, encabezados, ultima_fila):
+    """Aplica diseño compacto y legible al inventario exportado."""
+    ws.freeze_panes = 'A5'
+    ws.sheet_view.showGridLines = False
+    ws.auto_filter.ref = f"A4:{chr(64 + len(encabezados))}{ultima_fila}"
+
+    borde = Border(
+        left=Side(style='thin', color='D9E2F3'),
+        right=Side(style='thin', color='D9E2F3'),
+        top=Side(style='thin', color='D9E2F3'),
+        bottom=Side(style='thin', color='D9E2F3'),
+    )
+
+    for celda in ws[4]:
+        celda.fill = PatternFill('solid', fgColor='1F4E78')
+        celda.font = Font(color='FFFFFF', bold=True)
+        celda.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+        celda.border = borde
+    ws.row_dimensions[4].height = 28
+
+    for fila in range(5, ultima_fila + 1):
+        ws.row_dimensions[fila].height = 62
+        for celda in ws[fila]:
+            celda.border = borde
+            celda.alignment = Alignment(vertical='center', wrap_text=True)
+
+    anchos = {
+        1: 12, 2: 14, 3: 30, 4: 22, 5: 26,
+        6: 16, 7: 18, 8: 14, 9: 14, 10: 16,
+        11: 16, 12: 13,
+    }
+    for columna, ancho in anchos.items():
+        ws.column_dimensions[chr(64 + columna)].width = ancho
+
+
+@login_required
+def exportar_inventario_general(request):
+    """Exporta todos los resultados coincidentes con los filtros actuales, no solo la página."""
+    perfil = getattr(request.user, 'perfil', None)
+    if not perfil or perfil.rol not in ['administrador', 'almacen', 'tienda_online', 'tienda']:
+        return HttpResponse('No tiene permisos', status=403)
+
+    buscar = request.GET.get('buscar', '').strip()
+    estado = request.GET.get('estado', '').strip()
+    categoria_id = request.GET.get('categoria', '').strip()
+    tipo_ubicacion = request.GET.get('tipo_ubicacion', '').strip()
+    stock_minimo = request.GET.get('stock_minimo', '').strip()
+    ordenar_por = request.GET.get('ordenar', 'nombre').strip()
+    rol_filtro = request.GET.get('rol_filtro', '').strip()
+    ubicacion_filtro_id = request.GET.get('ubicacion_filtro', '').strip()
+    vista_exportacion = request.GET.get('vista_exportacion', 'normal').strip()
+
+    productos = Producto.objects.filter(activo=True).prefetch_related(
+        'productos_contenedores',
+        'inventario_set__ubicacion__almacen',
+        'inventario_set__ubicacion__tienda',
+    ).select_related('categoria')
+
+    if perfil.rol == 'almacen':
+        productos = productos.filter(productos_contenedores__contenedor__activo=True).distinct()
+
+    if buscar:
+        productos = productos.filter(
+            Q(codigo__icontains=buscar)
+            | Q(nombre__icontains=buscar)
+            | Q(categoria__nombre__icontains=buscar)
+        )
+    if categoria_id:
+        productos = productos.filter(categoria_id=categoria_id)
+
+    inventario_consolidado = []
+    for producto in productos:
+        stock_almacen = producto.stock
+        ubicaciones_detalle = []
+
+        perfiles_almacen = PerfilUsuario.objects.filter(rol='almacen', activo=True).select_related('almacen')
+        almacenes_info = []
+        seen = set()
+        for perfil_alm in perfiles_almacen:
+            nombre_almacen = perfil_alm.almacen.nombre if perfil_alm.almacen else (perfil_alm.nombre_ubicacion or 'Almacén')
+            key = (nombre_almacen or '').strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                almacenes_info.append(nombre_almacen.strip())
+        nombre_almacenes = ', '.join(almacenes_info) if almacenes_info else 'Almacén'
+
+        if stock_almacen > 0:
+            ubicaciones_detalle.append({'nombre': f'Almacén - {nombre_almacenes}', 'cantidad': stock_almacen, 'rol': 'almacen'})
+
+        inventarios_ubicacion = Inventario.objects.filter(producto=producto).exclude(
+            ubicacion__rol='almacen'
+        ).select_related('ubicacion', 'ubicacion__tienda', 'ubicacion__almacen')
+
+        for inv in inventarios_ubicacion:
+            if inv.ubicacion.rol == 'deposito':
+                nombre = inv.ubicacion.tienda.nombre if inv.ubicacion.tienda else (inv.ubicacion.nombre_ubicacion or 'Depósito')
+                ubicacion_nombre = f'Depósito - {nombre}'
+            elif inv.ubicacion.rol == 'tienda':
+                nombre = inv.ubicacion.tienda.nombre if inv.ubicacion.tienda else (inv.ubicacion.nombre_ubicacion or 'Tienda')
+                ubicacion_nombre = f'Tienda - {nombre}'
+            elif inv.ubicacion.rol == 'tienda_online':
+                ubicacion_nombre = f"T. Online - {inv.ubicacion.nombre_ubicacion or 'Tienda Virtual'}"
+            else:
+                ubicacion_nombre = inv.ubicacion.nombre_ubicacion or inv.ubicacion.get_rol_display()
+            ubicaciones_detalle.append({'nombre': ubicacion_nombre, 'cantidad': inv.cantidad, 'rol': inv.ubicacion.rol})
+
+        stock_depositos = sum(u['cantidad'] for u in ubicaciones_detalle if u['rol'] == 'deposito')
+        stock_tiendas = sum(u['cantidad'] for u in ubicaciones_detalle if u['rol'] == 'tienda')
+        stock_tiendas_virtuales = sum(u['cantidad'] for u in ubicaciones_detalle if u['rol'] == 'tienda_online')
+        total_stock = stock_almacen + stock_depositos + stock_tiendas + stock_tiendas_virtuales
+
+        if total_stock <= producto.stock_critico:
+            estado_stock = 'critico'
+        elif total_stock <= producto.stock_bajo:
+            estado_stock = 'bajo'
+        else:
+            estado_stock = 'normal'
+
+        agregar = True
+        if estado and estado_stock != estado:
+            agregar = False
+        if tipo_ubicacion:
+            cantidades_tipo = {
+                'almacen': stock_almacen,
+                'deposito': stock_depositos,
+                'tienda': stock_tiendas,
+                'tienda_online': stock_tiendas_virtuales,
+            }
+            if cantidades_tipo.get(tipo_ubicacion, 0) == 0:
+                agregar = False
+        if stock_minimo:
+            try:
+                if total_stock < int(stock_minimo):
+                    agregar = False
+            except ValueError:
+                pass
+        if rol_filtro:
+            if not any(u['rol'] == rol_filtro and u['cantidad'] > 0 for u in ubicaciones_detalle):
+                agregar = False
+        if ubicacion_filtro_id:
+            try:
+                ubicacion_id = int(ubicacion_filtro_id)
+                if rol_filtro == 'almacen':
+                    perfil_almacen = PerfilUsuario.objects.filter(id=ubicacion_id, rol='almacen').first()
+                    if not (perfil_almacen and stock_almacen > 0):
+                        agregar = False
+                elif not Inventario.objects.filter(producto=producto, ubicacion_id=ubicacion_id, cantidad__gt=0).exists():
+                    agregar = False
+            except ValueError:
+                pass
+
+        if agregar:
+            inventario_consolidado.append({
+                'producto': producto,
+                'stock_almacen': stock_almacen,
+                'nombre_almacenes': nombre_almacenes,
+                'ubicaciones_detalle': ubicaciones_detalle,
+                'stock_depositos': stock_depositos,
+                'stock_tiendas': stock_tiendas,
+                'stock_tiendas_virtuales': stock_tiendas_virtuales,
+                'total_stock': total_stock,
+                'estado_stock': estado_stock,
+            })
+
+    if ordenar_por == 'codigo':
+        inventario_consolidado.sort(key=lambda x: x['producto'].codigo)
+    elif ordenar_por == 'stock_asc':
+        inventario_consolidado.sort(key=lambda x: x['total_stock'])
+    elif ordenar_por == 'stock_desc':
+        inventario_consolidado.sort(key=lambda x: x['total_stock'], reverse=True)
+    elif ordenar_por == 'estado':
+        orden = {'critico': 0, 'bajo': 1, 'normal': 2}
+        inventario_consolidado.sort(key=lambda x: orden.get(x['estado_stock'], 3))
+    else:
+        inventario_consolidado.sort(key=lambda x: x['producto'].nombre.lower())
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'Inventario General'
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_setup.orientation = 'landscape'
+
+    valor_dolar = obtener_tipo_cambio_usd_por_perfil(perfil)
+
+    if vista_exportacion == 'avanzada':
+        encabezados = ['FOTO', 'CÓDIGO', 'PRODUCTO', 'CATEGORÍA', 'DESCRIPCIÓN', 'ALMACÉN / NOMBRE', 'STOCK ALMACÉN', 'DEPÓSITOS', 'TIENDAS', 'T. ONLINE', 'TOTAL', 'ESTADO']
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(encabezados))
+        ws['A1'] = 'INVENTARIO GENERAL CONSOLIDADO'
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(encabezados))
+        ws['A2'] = f'Exportado el {date.today().strftime("%d/%m/%Y")} - {len(inventario_consolidado)} productos'
+    else:
+        encabezados = ['FOTO', 'CÓDIGO', 'PRODUCTO', 'CATEGORÍA', 'DESCRIPCIÓN', 'ROL', 'UBICACIÓN', 'STOCK', 'CAJAS', 'PRECIO CAJA', 'PRECIO MAYOR', 'ESTADO']
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(encabezados))
+        ws['A1'] = 'INVENTARIO GENERAL - VISTA NORMAL'
+
+    ws['A1'].font = Font(size=16, bold=True, color='FFFFFF')
+    ws['A1'].fill = PatternFill('solid', fgColor='203864')
+    ws['A1'].alignment = Alignment(horizontal='center', vertical='center')
+    ws.row_dimensions[1].height = 32
+    ws['A2'].font = Font(size=10, italic=True, color='44546A')
+    ws['A2'].alignment = Alignment(horizontal='center')
+
+    for columna, titulo in enumerate(encabezados, start=1):
+        ws.cell(row=4, column=columna, value=titulo)
+
+    fila_excel = 5
+    if vista_exportacion == 'avanzada':
+        for item in inventario_consolidado:
+            producto = item['producto']
+            valores = [
+                '', producto.codigo, producto.nombre,
+                producto.categoria.nombre if producto.categoria else '',
+                producto.descripcion or 'Sin descripción',
+                item['nombre_almacenes'], item['stock_almacen'],
+                item['stock_depositos'], item['stock_tiendas'],
+                item['stock_tiendas_virtuales'], item['total_stock'],
+                item['estado_stock'].upper(),
+            ]
+            for col, valor in enumerate(valores, start=1):
+                ws.cell(row=fila_excel, column=col, value=valor)
+            miniatura = _imagen_excel_optimizada(producto.foto)
+            if miniatura:
+                imagen_excel = ExcelImage(miniatura)
+                imagen_excel.width = 72
+                imagen_excel.height = 72
+                ws.add_image(imagen_excel, f'A{fila_excel}')
+            fila_excel += 1
+    else:
+        filas_exportadas = []
+        for item in inventario_consolidado:
+            producto = item['producto']
+            calcular_precios_bs(producto, valor_dolar)
+            for ubicacion in item['ubicaciones_detalle']:
+                if ubicacion['cantidad'] <= 0:
+                    continue
+                if rol_filtro:
+                    if ubicacion['rol'] != rol_filtro:
+                        continue
+                if ubicacion_filtro_id:
+                    try:
+                        perfil_ubicacion = PerfilUsuario.objects.filter(id=int(ubicacion_filtro_id)).first()
+                        nombre_buscado = ''
+                        if perfil_ubicacion:
+                            if perfil_ubicacion.almacen:
+                                nombre_buscado = perfil_ubicacion.almacen.nombre
+                            elif perfil_ubicacion.tienda:
+                                nombre_buscado = perfil_ubicacion.tienda.nombre
+                            else:
+                                nombre_buscado = perfil_ubicacion.nombre_ubicacion or ''
+                        nombre_visible = ubicacion['nombre'].split(' - ', 1)[1] if ' - ' in ubicacion['nombre'] else ubicacion['nombre']
+                        if nombre_visible != nombre_buscado:
+                            continue
+                    except (ValueError, AttributeError):
+                        pass
+
+                rol_nombre = {'almacen': 'Almacén', 'deposito': 'Depósito', 'tienda': 'Tienda', 'tienda_online': 'Tienda Online'}.get(ubicacion['rol'], ubicacion['rol'])
+                nombre_ubicacion = ubicacion['nombre'].split(' - ', 1)[1] if ' - ' in ubicacion['nombre'] else ubicacion['nombre']
+                unidades_por_caja = producto.unidades_por_caja or 1
+                cajas = int((ubicacion['cantidad'] or 0) // unidades_por_caja)
+                if ubicacion['cantidad'] <= producto.stock_critico:
+                    estado_item = 'critico'
+                elif ubicacion['cantidad'] <= producto.stock_bajo:
+                    estado_item = 'bajo'
+                else:
+                    estado_item = 'normal'
+
+                filas_exportadas.append({
+                    'producto': producto,
+                    'rol': rol_nombre,
+                    'ubicacion': nombre_ubicacion,
+                    'stock': ubicacion['cantidad'],
+                    'cajas': cajas,
+                    'precio_caja': getattr(producto, 'precio_caja_bs', 0) or 0,
+                    'precio_mayor': getattr(producto, 'precio_mayor_bs', 0) or 0,
+                    'estado': estado_item,
+                })
+
+        filas_exportadas.sort(key=lambda x: (x['producto'].nombre.lower(), x['rol'].lower(), x['ubicacion'].lower()))
+        for fila in filas_exportadas:
+            producto = fila['producto']
+            valores = [
+                '', producto.codigo, producto.nombre,
+                producto.categoria.nombre if producto.categoria else '',
+                producto.descripcion or 'Sin descripción', fila['rol'], fila['ubicacion'],
+                fila['stock'], fila['cajas'], fila['precio_caja'], fila['precio_mayor'], fila['estado'].upper(),
+            ]
+            for col, valor in enumerate(valores, start=1):
+                celda = ws.cell(row=fila_excel, column=col, value=valor)
+                if col in (10, 11):
+                    celda.number_format = 'Bs. #,##0.00'
+            miniatura = _imagen_excel_optimizada(producto.foto)
+            if miniatura:
+                imagen_excel = ExcelImage(miniatura)
+                imagen_excel.width = 72
+                imagen_excel.height = 72
+                ws.add_image(imagen_excel, f'A{fila_excel}')
+            fila_excel += 1
+
+    ultima_fila = max(fila_excel - 1, 4)
+    _estilo_tabla_inventario(ws, encabezados, ultima_fila)
+
+    for fila in range(5, ultima_fila + 1):
+        estado_celda = ws.cell(row=fila, column=len(encabezados)).value
+        if estado_celda == 'CRITICO':
+            for celda in ws[fila]:
+                celda.fill = PatternFill('solid', fgColor='FDE9E7')
+        elif estado_celda == 'BAJO':
+            for celda in ws[fila]:
+                celda.fill = PatternFill('solid', fgColor='FFF2CC')
+
+    salida = BytesIO()
+    wb.save(salida)
+    salida.seek(0)
+
+    nombre = f'inventario_{vista_exportacion}_{date.today().strftime("%Y-%m-%d")}.xlsx'
+    response = HttpResponse(
+        salida.getvalue(),
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = f'attachment; filename="{nombre}"'
+    return response
 
 
 @login_required

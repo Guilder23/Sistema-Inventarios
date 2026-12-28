@@ -30,3 +30,6 @@ django-storages[s3]==1.14.2
 
 # Generación de PDFs (solo cuando lo necesites, descomenta)
 reportlab==4.0.9
+
+# Generación de archivos Excel con formato e imágenes
+openpyxl==3.1.5
