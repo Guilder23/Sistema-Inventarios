@@ -172,7 +172,7 @@ function actualizarTotales() {
 document.getElementById('inputBuscarProducto') && document.getElementById('inputBuscarProducto').addEventListener('input', function(e) {
     const query = this.value.trim();
     
-    if (query.length < 2) {
+    if (query.length < 1) {
         document.getElementById('resultadosBusqueda').style.display = 'none';
         return;
     }
