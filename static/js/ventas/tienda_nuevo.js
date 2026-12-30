@@ -1379,7 +1379,7 @@ function refrescarBusquedaActual() {
     if (!inputBuscar) return;
 
     const query = inputBuscar.value.trim();
-    if (query.length >= 2) {
+    if (query.length >= 1) {
         buscarProductos(query);
         return;
     }
@@ -1436,7 +1436,7 @@ function inicializarBusqueda() {
 
             clearTimeout(debounceBusqueda);
 
-            if (query.length < 2) {
+            if (query.length < 1) {
                 const resultados = document.getElementById('resultadosBusqueda');
                 const sugeridosWrap = document.getElementById('productosSugeridos');
 

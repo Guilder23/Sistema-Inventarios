@@ -1232,11 +1232,11 @@ def buscar_productos(request):
     tipo_venta = request.GET.get('tipo_venta', '').strip().lower()  # 'tienda' o 'deposito'
     sin_filtro = request.GET.get('sin_filtro', '')
     
-    if len(query) < 2:
+    if len(query) < 1:
         return JsonResponse({
             'productos': [],
             'debug': {
-                'error': 'Query muy corta (< 2 caracteres)',
+                'error': 'Query vacía',
                 'query': query,
             }
         })
@@ -1249,9 +1249,16 @@ def buscar_productos(request):
         except:
             return JsonResponse({'error': 'No hay perfil', 'productos': []})
         
-        # Buscar productos por nombre o código, activos
+        # Para un carácter, buscar solo códigos exactos para evitar demasiados resultados.
+        filtro_busqueda = (
+            Q(codigo__iexact=query)
+            if len(query) == 1
+            else Q(nombre__icontains=query) | Q(codigo__icontains=query)
+        )
+
+        # Buscar productos activos y priorizar coincidencias de código.
         productos = Producto.objects.filter(
-            Q(nombre__icontains=query) | Q(codigo__icontains=query),
+            filtro_busqueda,
             activo=True,
         ).select_related('categoria').annotate(
             prioridad_codigo=Case(

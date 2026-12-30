@@ -231,7 +231,7 @@ function initBuscadorProductos() {
 
         clearTimeout(debounceTimer);
 
-        if (query.length < 2) {
+        if (query.length < 1) {
             $resultados.hide().empty();
             $buscando.hide();
             return;
@@ -253,7 +253,7 @@ function initBuscadorProductos() {
 
 // Re-mostrar resultados al enfocar si hay contenido
     $input.on('focus', function () {
-        if ($resultados.children().length > 0 && $(this).val().length >= 2) {
+        if ($resultados.children().length > 0 && $(this).val().trim().length >= 1) {
             $resultados.show();
         }
     });
